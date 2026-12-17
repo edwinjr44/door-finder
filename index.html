@@ -32,9 +32,25 @@ main{flex:1;display:flex;flex-direction:column;align-items:center;justify-conten
 .here #dist{color:var(--ok)}
 .here #arrow path{fill:var(--ok)}
 #drive{display:none;background:var(--card);color:var(--fg);border:1px solid var(--line)}
+#modes{display:flex;gap:4px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:4px}
+#modes button{flex:1;height:44px;background:transparent;color:var(--mut);font-size:16px}
+#modes button.on{background:var(--acc);color:#000}
+#here{display:none;flex:1;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center}
+.mode-here #here{display:flex}
+.mode-here main,.mode-here form,.mode-here #target,.mode-here #drive{display:none!important}
+#hTop{font-size:14px;font-weight:700;letter-spacing:1px;color:var(--mut);text-transform:uppercase}
+#hNum{font-size:68px;font-weight:800;letter-spacing:-1px;font-variant-numeric:tabular-nums;color:var(--acc);line-height:1}
+#hStreet{font-size:28px;font-weight:700}
+#hRange{font-size:18px}
+#hNear{font-size:15px;color:var(--mut)}
+#hSub{font-size:14px;color:var(--mut);min-height:18px}
 </style>
 </head>
 <body>
+<div id="modes">
+  <button type="button" id="mFind" class="on">Find a stop</button>
+  <button type="button" id="mHere">Where am I</button>
+</div>
 <form id="f" autocomplete="off">
   <input id="q" type="text" enterkeyhint="go" autocapitalize="words" placeholder="Address (tap 🎤 on keyboard)">
   <button type="submit">Go</button>
@@ -49,6 +65,14 @@ main{flex:1;display:flex;flex-direction:column;align-items:center;justify-conten
   <div id="dist">—</div>
   <div id="sub">Enter a stop to start</div>
 </main>
+<section id="here">
+  <div id="hTop">You're at</div>
+  <div id="hNum">—</div>
+  <div id="hStreet"></div>
+  <div id="hRange"></div>
+  <div id="hNear"></div>
+  <div id="hSub">Getting your location…</div>
+</section>
 <button id="drive" type="button">Drive there in Apple Maps</button>
 <button id="start" type="button">Start: allow location + compass</button>
 <script>
@@ -137,7 +161,7 @@ function begin(){
     if(gpsMsg) msg('');
     S.me={lat:p.coords.latitude,lon:p.coords.longitude}; S.acc=p.coords.accuracy||0;
     S.gpsHeading=(p.coords.speed>0.7&&p.coords.heading!=null&&!isNaN(p.coords.heading))?p.coords.heading:null;
-    render();
+    render(); whereAmI();
   },err=>{
     if(err.code===1) msg('Location is blocked. Allow it in Settings › Privacy › Location Services › Safari.',true);
     else if(!S.me) msg('Waiting for GPS…',true);
@@ -158,7 +182,7 @@ function listen(){
 }
 let lock=null;
 async function keepAwake(){try{if('wakeLock' in navigator&&!lock){lock=await navigator.wakeLock.request('screen');lock.onrelease=()=>{lock=null}}}catch(e){}}
-document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&S.dest)keepAwake()});
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&(S.dest||mode==='here'))keepAwake()});
 
 /* ---------- math + draw ---------- */
 const R=6371000,rad=x=>x*Math.PI/180,deg=x=>x*180/Math.PI;
@@ -181,7 +205,58 @@ function render(){
   $('drive').style.display=d>400?'block':'none';
 }
 
+/* ---------- where am I ---------- */
+const REV='https://geosearch.planninglabs.nyc/v2/reverse';
+const H={at:null,t:0,busy:false,res:null};
+let mode='find';
+function setMode(m){
+  mode=m; document.body.classList.toggle('mode-here',m==='here');
+  $('mFind').classList.toggle('on',m==='find'); $('mHere').classList.toggle('on',m==='here');
+  if(m==='here'){begin(); keepAwake(); H.at=null; H.t=0; whereAmI()}
+}
+const normSt=s=>(s||'').toUpperCase().replace(/\s+/g,' ').trim();
+const numKey=n=>{const p=(n||'').split('-').map(x=>parseInt(x,10)||0);return p.length>1?p[0]*100000+p[1]:p[0]};
+async function whereAmI(){
+  if(mode!=='here') return;
+  if(!S.me){$('hSub').textContent='Waiting for GPS…';return}
+  hereSub();
+  const now=Date.now();
+  if(H.busy||now-H.t<5000) return;                      // at most one lookup every 5 s
+  if(H.at&&H.res&&dist(H.at,S.me)<12) return;           // haven't moved enough to change
+  H.busy=true; H.t=now; const at={lat:S.me.lat,lon:S.me.lon};
+  try{
+    const r=await fetch(REV+'?size=40&point.lat='+at.lat.toFixed(6)+'&point.lon='+at.lon.toFixed(6));
+    if(!r.ok) throw new Error(r.status);
+    const j=await r.json(), seen=new Set(), list=[];
+    (j.features||[]).forEach(f=>{
+      const p=f.properties||{}, c=f.geometry&&f.geometry.coordinates;
+      if(!p.housenumber||!p.street||!c) return;
+      const k=c[0].toFixed(5)+','+c[1].toFixed(5); if(seen.has(k)) return; seen.add(k);  // drop alias names for the same building
+      list.push({num:p.housenumber,street:p.street,d:dist(at,{lat:c[1],lon:c[0]})});
+    });
+    if(!list.length){H.res=null;$('hNum').textContent='—';$('hStreet').textContent='';$('hRange').textContent='';$('hNear').textContent='';$('hSub').textContent='No addresses found here.';return}
+    list.sort((a,b)=>a.d-b.d);
+    const n=list[0], st=normSt(n.street);
+    const same=list.filter(x=>normSt(x.street)===st).sort((a,b)=>numKey(a.num)-numKey(b.num));
+    const others=[...new Set(list.filter(x=>normSt(x.street)!==st&&x.d<90).map(x=>title(x.street)))].slice(0,2);
+    H.at=at; H.res={n,same,others};
+    $('hNum').textContent=n.num;
+    $('hStreet').textContent=title(n.street);
+    $('hRange').textContent=same.length>1?'This block: '+same[0].num+' to '+same[same.length-1].num:'';
+    $('hNear').textContent=others.length?'Also near: '+others.join(' · '):'';
+    hereSub();
+  }catch(e){$('hSub').textContent='Lookup failed. Check your signal.'}
+  finally{H.busy=false}
+}
+function hereSub(){
+  if(!H.res||!S.me) return;
+  const accFt=Math.round(S.acc*3.28084), dFt=Math.round(H.res.n.d*3.28084);
+  $('hSub').textContent='Nearest door ~'+dFt+' ft · GPS ±'+accFt+' ft'+(accFt>100?' · GPS is rough, numbers may be off':'');
+}
+
 /* ---------- UI ---------- */
+$('mFind').addEventListener('click',()=>setMode('find'));
+$('mHere').addEventListener('click',()=>setMode('here'));
 $('f').addEventListener('submit',e=>{e.preventDefault();go($('q').value)});
 $('start').addEventListener('click',begin);
 $('drive').addEventListener('click',()=>{if(S.dest)location.href='https://maps.apple.com/?daddr='+S.dest.lat+','+S.dest.lon+'&dirflg=d'});
